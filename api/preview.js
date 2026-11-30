@@ -1,6 +1,6 @@
-// Função da Vercel: recebe ?url=LINK e devolve título, foto, preço e loja do produto.
-// Tenta vários "disfarces" (navegador, WhatsApp, Facebook, celular) e, se ainda faltar algo,
-// usa o serviço gratuito microlink.io como reserva.
+// Função da Vercel: recebe ?url=LINK e devolve nome, foto, preço, descrição e loja do produto.
+// Ordem: 1) lê a página com vários "disfarces"; 2) microlink.io (navegador de verdade);
+// 3) r.jina.ai (também renderiza páginas com JavaScript, como as de lojas de moda).
 const UAS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
   'WhatsApp/2.23.20.0 A',
@@ -8,7 +8,10 @@ const UAS = [
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
 ];
 const PRIVATE = /^(localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/;
-const BLOCKED_TITLE = /robot check|captcha|access denied|just a moment|attention required|are you a human|verifica|acesso negado|forbidden/i;
+const BLOCKED_TITLE = /robot check|captcha|access denied|just a moment|attention required|are you a human|acesso negado|forbidden|pardon our interruption/i;
+
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const compact = s => norm(s).replace(/[^a-z0-9]/g, '');
 
 function dec(s) {
   return String(s || '')
@@ -16,6 +19,35 @@ function dec(s) {
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(n))
     .replace(/\s+/g, ' ').trim();
+}
+const strip = t => dec(String(t || '').replace(/<[^>]+>/g, ' '));
+
+// "zara" a partir de https://www.zara.com/br/...
+function labelOf(href) {
+  try {
+    const parts = new URL(href).hostname.split('.').filter(p => !/^(www|m|com|br|co|net|org|shop|loja|store)$/.test(p));
+    return compact(parts[0] || '');
+  } catch (e) { return ''; }
+}
+
+// Tira o nome da loja do título ("CAMISA | ZARA Brasil" vira "Camisa") e ajusta caixa alta.
+function cleanTitle(raw, label) {
+  let t = dec(raw);
+  if (!t) return '';
+  t = t.replace(/^amazon[^:]{0,20}:\s*/i, '');
+  const segs = t.split(/\s+[|–—]\s+|\s+-\s+/).map(s => s.trim()).filter(Boolean);
+  const isStore = s => {
+    const c = compact(s);
+    if (!c) return true;
+    if (/^(brasil|brazil|loja online|compre online|site oficial|oficial)$/.test(norm(s).trim())) return true;
+    return !!label && (c.includes(label) || (c.length >= 4 && label.includes(c)));
+  };
+  let out;
+  if (segs.length > 1) out = segs.filter(s => !isStore(s));
+  else out = (label && compact(t).includes(label) && compact(t).length <= label.length + 7) ? [] : segs;
+  t = out.join(' - ');
+  if (t.length > 4 && t === t.toUpperCase() && /[A-ZÀ-Ú]/.test(t)) t = t.charAt(0) + t.slice(1).toLowerCase();
+  return t.slice(0, 200);
 }
 
 function meta(html, keys) {
@@ -68,6 +100,7 @@ function parsePrice(v) {
 }
 
 function extract(html, base) {
+  const label = labelOf(base);
   const ld = ldProduct(html);
   let ldImg = ld && ld.image;
   if (Array.isArray(ldImg)) ldImg = ldImg[0];
@@ -75,10 +108,14 @@ function extract(html, base) {
   let offer = ld && ld.offers;
   if (Array.isArray(offer)) offer = offer[0];
 
-  const titleTag = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
   const amzTitle = (html.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || [])[1];
-  let title = dec(amzTitle || (ld && ld.name) || meta(html, ['og:title', 'twitter:title']) || titleTag || '');
-  if (BLOCKED_TITLE.test(title)) title = '';
+  const h1 = (html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1];
+  const titleTag = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
+  let title = '';
+  for (const c of [strip(amzTitle), ld && ld.name, meta(html, ['og:title']), meta(html, ['twitter:title']), strip(h1), titleTag]) {
+    const t = cleanTitle(c, label);
+    if (t && !BLOCKED_TITLE.test(t)) { title = t; break; }
+  }
 
   const amzImg =
     (html.match(/"hiRes"\s*:\s*"(https:[^"]+)"/i) || [])[1] ||
@@ -92,15 +129,11 @@ function extract(html, base) {
     meta(html, ['product:price:amount', 'og:price:amount']) ||
     (offer && (offer.price || offer.lowPrice)) || amzPrice || ''
   );
-  const strip = t => dec(String(t || '').replace(/<[^>]+>/g, ' '));
+
   const bullets = (html.match(/id=["']feature-bullets["'][\s\S]*?<\/ul>/i) || [''])[0]
     .match(/<span class=["']a-list-item["'][^>]*>([\s\S]*?)<\/span>/gi);
   const amzDesc = bullets ? bullets.map(strip).filter(Boolean).map(x => '• ' + x).join('\n') : '';
-  const cands = [
-    strip(ld && ld.description),
-    meta(html, ['og:description', 'twitter:description', 'description']),
-    amzDesc
-  ].filter(Boolean);
+  const cands = [strip(ld && ld.description), meta(html, ['og:description', 'twitter:description', 'description']), amzDesc].filter(Boolean);
   let description = cands.sort((a, b) => b.length - a.length)[0] || '';
   if (description.length > 900) description = description.slice(0, 900).replace(/\s+\S*$/, '') + '...';
   return { title, image, price, description };
@@ -126,6 +159,13 @@ async function grab(href, ua, ms) {
   }
 }
 
+async function timed(url, ms, opts) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, Object.assign({ signal: ctrl.signal }, opts || {})); }
+  finally { clearTimeout(timer); }
+}
+
 module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 's-maxage=3600');
   let u;
@@ -139,7 +179,7 @@ module.exports = async (req, res) => {
   const start = Date.now();
 
   for (const ua of UAS) {
-    if (Date.now() - start > 13000) break;
+    if (Date.now() - start > 11000) break;
     try {
       const g = await grab(u.href, ua, 5000);
       status = g.status;
@@ -154,20 +194,28 @@ module.exports = async (req, res) => {
       lastErr = err.name === 'AbortError' ? 'tempo esgotado' : String((err && err.message) || err);
     }
   }
+  const label = labelOf(finalUrl);
 
   if (!(best.title && best.image)) {
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 7000);
-      const r = await fetch('https://api.microlink.io/?url=' + encodeURIComponent(u.href), { signal: ctrl.signal });
-      clearTimeout(timer);
+      const r = await timed('https://api.microlink.io/?url=' + encodeURIComponent(u.href), 6000);
       const j = await r.json();
       if (j && j.status === 'success' && j.data) {
-        const t = dec(j.data.title || '');
-        if (!BLOCKED_TITLE.test(t)) best.title = best.title || t;
+        const t = cleanTitle(j.data.title, label);
+        if (t && !BLOCKED_TITLE.test(t)) best.title = best.title || t;
         best.image = best.image || (j.data.image && j.data.image.url) || '';
-        best.description = best.description || dec(j.data.description || '');
+        if (!best.description) best.description = dec(j.data.description || '');
       }
+    } catch (e) { /* sem reserva */ }
+  }
+
+  if (!best.title) {
+    try {
+      const r = await timed('https://r.jina.ai/' + u.href, 7000, { headers: { 'Accept': 'text/plain' } });
+      const txt = await r.text();
+      const m = txt.match(/^Title:\s*(.+)$/m);
+      const t = m ? cleanTitle(m[1], label) : '';
+      if (t && !BLOCKED_TITLE.test(t)) best.title = t;
     } catch (e) { /* sem reserva */ }
   }
 
@@ -178,6 +226,6 @@ module.exports = async (req, res) => {
     });
   }
   const host = new URL(finalUrl).hostname.replace(/^www\./, '');
-  const store = host.split('.')[0].replace(/^./, c => c.toUpperCase());
+  const store = (host.split('.').filter(p => !/^(m|shop|loja)$/.test(p))[0] || host).replace(/^./, c => c.toUpperCase());
   return res.status(200).json({ title: best.title, image: best.image, price: best.price, description: best.description, store, url: finalUrl });
 };
